@@ -1,0 +1,222 @@
+---
+# ==============================================================================
+# Playbook 1: Tự động cài đặt PostgreSQL 16, pgAudit & thiết lập Streaming Replication (TLS)
+# Nhóm 7 - NT542.R12 | Chuẩn CIS PostgreSQL 16 Benchmark v1.1.0 (CIS 1.7, 5.1, 7.1, 7.5)
+# ==============================================================================
+- name: "Install PostgreSQL 16 from Official PGDG Repo & pgAudit (All Nodes)"
+  hosts: pg_cluster
+  become: yes
+  tasks:
+    - name: "Install prerequisites"
+      apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - acl
+          - ssl-cert
+        state: present
+        update_cache: yes
+
+    - name: "Add PostgreSQL PGDG GPG key"
+      shell: |
+        install -d /etc/apt/keyrings
+        curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor --yes -o /etc/apt/keyrings/postgresql.gpg
+      args:
+        creates: /etc/apt/keyrings/postgresql.gpg
+
+    - name: "Add PostgreSQL PGDG repository"
+      shell: |
+        echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+      args:
+        creates: /etc/apt/sources.list.d/pgdg.list
+
+    - name: "Install PostgreSQL 16 and pgAudit extension"
+      apt:
+        name:
+          - postgresql-16
+          - postgresql-contrib-16
+          - postgresql-16-pgaudit
+        state: present
+        update_cache: yes
+
+    - name: "Ensure postgres user belongs to ssl-cert group to read TLS key"
+      user:
+        name: postgres
+        groups: ssl-cert
+        append: yes
+
+- name: "Configure PostgreSQL Primary, Database Standard & TLS Replication"
+  hosts: primary
+  become: yes
+  tasks:
+    - name: "Configure listen_addresses, WAL, SSL and pgAudit on Primary"
+      become_user: postgres
+      shell: |
+        psql -c "ALTER SYSTEM SET listen_addresses = '{{ primary_ip }},127.0.0.1';"
+        psql -c "ALTER SYSTEM SET wal_level = 'replica';"
+        psql -c "ALTER SYSTEM SET max_wal_senders = 10;"
+        psql -c "ALTER SYSTEM SET max_replication_slots = 10;"
+        psql -c "ALTER SYSTEM SET shared_preload_libraries = 'pgaudit';"
+        psql -c "ALTER SYSTEM SET logging_collector = 'on';"
+        psql -c "ALTER SYSTEM SET ssl = 'on';"
+        psql -c "ALTER SYSTEM SET ssl_min_protocol_version = 'TLSv1.2';"
+
+    - name: "Remove overly broad VPC replication rule in pg_hba.conf if present"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        regexp: "^host\\s+replication\\s+{{ replicator_user }}\\s+"
+        state: absent
+
+    - name: "[CIS 7.1] Enforce hostssl & exact Standby IP for Replication, and Scanner access in pg_hba.conf"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "{{ item }}"
+        insertbefore: "^host\\s+all\\s+all\\s+{{ vpc_cidr | regex_escape }}"
+        state: present
+      loop:
+        - "hostssl replication     {{ replicator_user }}      {{ standby_ip }}/32         scram-sha-256"
+        - "host    all             all             {{ scanner_ip }}/32         scram-sha-256"
+
+    - name: "Restart PostgreSQL Primary to apply preload, TLS & listen_addresses"
+      systemd:
+        name: postgresql
+        state: restarted
+
+    - name: "Create standard roles and nt542_db (using variables from group_vars)"
+      become_user: postgres
+      no_log: true
+      shell: |
+        psql -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ replicator_user }}') THEN
+            CREATE ROLE {{ replicator_user }} WITH REPLICATION LOGIN ENCRYPTED PASSWORD '{{ replicator_password }}';
+          ELSE
+            ALTER ROLE {{ replicator_user }} WITH REPLICATION LOGIN ENCRYPTED PASSWORD '{{ replicator_password }}';
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_owner') THEN
+            CREATE ROLE app_owner WITH LOGIN ENCRYPTED PASSWORD '{{ app_owner_password }}';
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') THEN
+            CREATE ROLE app_writer WITH LOGIN ENCRYPTED PASSWORD '{{ app_writer_password }}';
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') THEN
+            CREATE ROLE app_reader WITH LOGIN ENCRYPTED PASSWORD '{{ app_reader_password }}';
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'intern_inactive') THEN
+            CREATE ROLE intern_inactive WITH LOGIN ENCRYPTED PASSWORD '{{ intern_inactive_password }}';
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'monitor_dba') THEN
+            CREATE ROLE monitor_dba WITH LOGIN ENCRYPTED PASSWORD '{{ monitor_dba_password }}';
+          END IF;
+        END \$\$;"
+        psql -tc "SELECT 1 FROM pg_database WHERE datname = '{{ db_name }}'" | grep -q 1 || psql -c "CREATE DATABASE {{ db_name }};"
+
+    - name: "Create sample table employees in nt542_db"
+      become_user: postgres
+      shell: |
+        psql -d {{ db_name }} -c "CREATE TABLE IF NOT EXISTS employees (
+          id SERIAL PRIMARY KEY,
+          name VARCHAR(100),
+          department VARCHAR(50),
+          salary NUMERIC(12,2),
+          ssn VARCHAR(20)
+        );"
+        psql -d {{ db_name }} -c "INSERT INTO employees (name, department, salary, ssn)
+          SELECT * FROM (VALUES
+            ('Nguyen Van A', 'HR', 18000000.00, '079090001111'),
+            ('Tran Thi B', 'IT', 28000000.00, '079090002222'),
+            ('Le Van C', 'Finance', 35000000.00, '079090003333'),
+            ('Pham Thi D', 'HR', 16000000.00, '079090004444'),
+            ('Hoang Van E', 'IT', 30000000.00, '079090005555')
+          ) AS v(n, d, s, ssn)
+          WHERE NOT EXISTS (SELECT 1 FROM employees);"
+        psql -d {{ db_name }} -c "GRANT SELECT ON TABLE employees TO app_reader;"
+
+- name: "Configure PostgreSQL Standby via pg_basebackup (Encrypted TLS)"
+  hosts: standby
+  become: yes
+  tasks:
+    - name: "[CIS 1.7 / 5.1] Configure secure .pgpass (0600) instead of PGPASSWORD env var"
+      copy:
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: '0600'
+        content: |
+          {{ primary_ip }}:{{ pg_port }}:*:{{ replicator_user }}:{{ replicator_password }}
+      no_log: true
+
+    - name: "Check if Standby is already configured"
+      stat:
+        path: "{{ pg_data_dir }}/standby.signal"
+      register: standby_flag
+
+    - name: "Stop PostgreSQL on Standby before basebackup"
+      systemd:
+        name: postgresql
+        state: stopped
+      when: not standby_flag.stat.exists
+
+    - name: "[CIS 7.5] Clear old data directory and run pg_basebackup with sslmode=require"
+      become_user: postgres
+      shell: |
+        rm -rf {{ pg_data_dir }}/*
+        pg_basebackup -d "host={{ primary_ip }} port={{ pg_port }} user={{ replicator_user }} sslmode=require" -D {{ pg_data_dir }}/ -Fp -Xs -R -P
+      when: not standby_flag.stat.exists
+
+    - name: "Ensure data directory permissions (0700) on Standby"
+      file:
+        path: "{{ pg_data_dir }}"
+        owner: postgres
+        group: postgres
+        mode: '0700'
+
+    - name: "Ensure PostgreSQL Standby is started before verifying conninfo"
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    - name: "[CIS 7.5] Check if existing primary_conninfo already enforces sslmode=require"
+      shell: |
+        grep -qE "^primary_conninfo\s*=.*sslmode=(require|verify-ca|verify-full)" {{ pg_data_dir }}/postgresql.auto.conf
+      register: conninfo_ssl_ok
+      failed_when: false
+      changed_when: false
+      when: standby_flag.stat.exists
+
+    - name: "[CIS 7.5] Enforce sslmode=require in primary_conninfo via ALTER SYSTEM"
+      become_user: postgres
+      shell: |
+        psql -c "ALTER SYSTEM SET primary_conninfo = 'user={{ replicator_user }} passfile=/var/lib/postgresql/.pgpass host={{ primary_ip }} port={{ pg_port }} sslmode=require';"
+      when: standby_flag.stat.exists and conninfo_ssl_ok.rc != 0
+
+    - name: "Restart PostgreSQL Standby to apply updated TLS primary_conninfo"
+      systemd:
+        name: postgresql
+        state: restarted
+      when: standby_flag.stat.exists and conninfo_ssl_ok.rc != 0
+
+- name: "Verify Encrypted Streaming Replication from Primary"
+  hosts: primary
+  become: yes
+  tasks:
+    - name: "[CIS 7.1 / 7.5] Verify active streaming replication over TLS/SSL"
+      become_user: postgres
+      shell: |
+        psql -X -A -t -c "SELECT r.client_addr || '|' || r.usename || '|' || r.state || '|' || r.sync_state || '|' || s.ssl || '|' || coalesce(s.version,'none') FROM pg_stat_replication r JOIN pg_stat_ssl s ON r.pid = s.pid;"
+      register: rep_ssl_check
+      retries: 5
+      delay: 3
+      until: "'streaming' in rep_ssl_check.stdout and '|true|' in rep_ssl_check.stdout"
+
+    - name: "Display Replication & TLS Status"
+      become_user: postgres
+      shell: |
+        psql -x -c "SELECT r.client_addr, r.usename, r.state, r.sync_state, s.ssl, s.version AS tls_version FROM pg_stat_replication r JOIN pg_stat_ssl s ON r.pid = s.pid;"
+      register: rep_display
+
+    - name: "Print Replication & TLS Verification Output"
+      debug:
+        msg: "{{ rep_display.stdout_lines }}"

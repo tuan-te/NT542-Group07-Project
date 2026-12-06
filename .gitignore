@@ -1,0 +1,10 @@
+# Terraform state & local files
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# SSH Private Keys & Secrets
+1-infrastructure/cis_pg_key
+*.pem
+2-configuration/group_vars/all/secrets.yml

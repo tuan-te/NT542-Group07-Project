@@ -1,0 +1,127 @@
+---
+# ==============================================================================
+# Playbook 2: Giả lập sai lệch cấu hình ban đầu (Phục vụ Case 1 - Baseline Audit)
+# Nhóm 7 - NT542.R12 | Tái lập đầy đủ lỗi cho toàn bộ 4 Module (không làm gãy Replication)
+# ==============================================================================
+- name: "Case 1 Setup - Inject OS & File Misconfigurations (All Nodes)"
+  hosts: pg_cluster
+  become: yes
+  tasks:
+    - name: "[CIS 2.1 Fail] Set insecure umask 0002 in postgres profile"
+      lineinfile:
+        path: "{{ item }}"
+        regexp: '^umask '
+        line: 'umask 0002'
+        create: yes
+        owner: postgres
+        group: postgres
+      loop:
+        - /var/lib/postgresql/.bashrc
+        - /var/lib/postgresql/.profile
+
+    - name: "[CIS 2.2 Fail] Set overly permissive 0777 on PostgreSQL extension directory"
+      file:
+        path: "/usr/share/postgresql/{{ pg_version }}/extension"
+        mode: '0777'
+        state: directory
+
+    - name: "[CIS 2.3 Fail] Remove /dev/null symlink and create plain .psql_history"
+      file:
+        path: /var/lib/postgresql/.psql_history
+        state: absent
+
+    - name: "[CIS 2.3 Fail] Create regular .psql_history file"
+      file:
+        path: /var/lib/postgresql/.psql_history
+        state: touch
+        owner: postgres
+        group: postgres
+        mode: '0644'
+
+    - name: "[CIS 2.4 Fail] Create .pg_service.conf with plaintext password"
+      copy:
+        dest: /var/lib/postgresql/.pg_service.conf
+        owner: postgres
+        group: postgres
+        mode: '0644'
+        content: |
+          [nt542_app]
+          host={{ primary_ip }}
+          port={{ pg_port }}
+          dbname={{ db_name }}
+          user=app_owner
+          password=InsecureBaselinePass123!
+
+- name: "Case 1 Setup - Inject SQL & Config Misconfigurations (Primary Only)"
+  hosts: primary
+  become: yes
+  tasks:
+    - name: "[CIS 4.3 / 4.9 Fail] Grant excessive SUPERUSER to app_owner and monitor_dba"
+      become_user: postgres
+      shell: |
+        psql -c "ALTER ROLE app_owner SUPERUSER;"
+        psql -c "ALTER ROLE monitor_dba SUPERUSER;"
+
+    - name: "[CIS 4.4 Fail] Enable login on inactive account (intern_inactive)"
+      become_user: postgres
+      shell: psql -c "ALTER ROLE intern_inactive LOGIN;"
+
+    - name: "[CIS 4.5 Fail] Create SECURITY DEFINER function callable by PUBLIC"
+      become_user: postgres
+      shell: |
+        psql -d {{ db_name }} << 'EOF'
+        CREATE OR REPLACE FUNCTION update_emp_salary(emp_id INT, new_salary NUMERIC)
+        RETURNS VOID AS $$
+        BEGIN
+            UPDATE employees SET salary = new_salary WHERE id = emp_id;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER;
+        GRANT EXECUTE ON FUNCTION update_emp_salary(INT, NUMERIC) TO PUBLIC;
+        EOF
+
+    - name: "[CIS 4.6 Fail] Grant excessive DML (INSERT, UPDATE, DELETE) to app_reader"
+      become_user: postgres
+      shell: psql -d {{ db_name }} -c "GRANT INSERT, UPDATE, DELETE ON TABLE employees TO app_reader;"
+
+    - name: "[CIS 4.7 Fail] Disable Row Level Security on employees"
+      become_user: postgres
+      shell: psql -d {{ db_name }} -c "ALTER TABLE employees DISABLE ROW LEVEL SECURITY;"
+
+    - name: "[CIS 5.5 Fail] Remove per-account connection limits (-1)"
+      become_user: postgres
+      shell: |
+        for r in postgres replicator app_owner app_writer app_reader intern_inactive monitor_dba; do
+          psql -c "ALTER ROLE $r CONNECTION LIMIT -1;"
+        done
+
+    - name: "[CIS 3.1.6 / 3.1.20 / 3.1.21 / 3.2 / 6.9 Fail] Inject logging, pgAudit and legacy TLS misconfigurations"
+      become_user: postgres
+      shell: |
+        psql -c "ALTER SYSTEM SET log_file_mode = '0666';"
+        psql -c "ALTER SYSTEM SET log_connections = 'off';"
+        psql -c "ALTER SYSTEM SET log_disconnections = 'off';"
+        psql -c "ALTER SYSTEM SET ssl_min_protocol_version = 'TLSv1';"
+        psql -c "ALTER SYSTEM RESET shared_preload_libraries;"
+        psql -d {{ db_name }} -c "DROP EXTENSION IF EXISTS pgaudit;"
+
+    - name: "[CIS 5.3 Fail] Inject insecure local trust rule in pg_hba.conf"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "local   all             all                                     trust"
+        insertbefore: "^local\\s+all"
+        backup: yes
+
+    - name: "[CIS 5.4 Fail] Inject insecure trust and md5 host rules in pg_hba.conf"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "{{ item }}"
+        insertbefore: "^host\\s+all"
+        backup: yes
+      loop:
+        - "host    all             all             {{ scanner_ip }}/32           trust"
+        - "host    all             all             0.0.0.0/0               md5"
+
+    - name: "Restart PostgreSQL Primary to activate baseline misconfigurations"
+      systemd:
+        name: postgresql
+        state: restarted

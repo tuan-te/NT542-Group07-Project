@@ -1,0 +1,212 @@
+---
+# ==============================================================================
+# Playbook 3: Khắc phục có kiểm soát theo CIS PostgreSQL 16 Benchmark v1.1.0 (Case 2)
+# Nhóm 7 - NT542.R12
+# Đặc điểm: Backup cấu hình (.bak), kiểm tra cú pháp trước/sau reload, bảo toàn TLS Replication
+# ==============================================================================
+- name: "Case 2 Remediation - OS, File Permissions & Config (All Nodes)"
+  hosts: pg_cluster
+  become: yes
+  tasks:
+    - name: "Backup pg_hba.conf and postgresql.auto.conf with timestamp"
+      copy:
+        src: "{{ item }}"
+        dest: "{{ item }}.bak_{{ ansible_date_time.iso8601_basic_short }}"
+        remote_src: yes
+      failed_when: false
+      loop:
+        - "{{ pg_conf_dir }}/pg_hba.conf"
+        - "{{ pg_data_dir }}/postgresql.auto.conf"
+
+    - name: "[CIS 2.1] Enforce secure umask 0077 for postgres user"
+      lineinfile:
+        path: "{{ item }}"
+        regexp: '^umask '
+        line: 'umask 0077'
+        create: yes
+        owner: postgres
+        group: postgres
+      loop:
+        - /var/lib/postgresql/.bashrc
+        - /var/lib/postgresql/.profile
+        - /var/lib/postgresql/.bash_profile
+
+    - name: "[CIS 2.2] Enforce ownership and permissions (755 root:root) on extension directory"
+      file:
+        path: "/usr/share/postgresql/{{ pg_version }}/extension"
+        owner: root
+        group: root
+        mode: '0755'
+        state: directory
+
+    - name: "[CIS 2.3] Symlink .psql_history to /dev/null (Idempotent)"
+      file:
+        src: /dev/null
+        dest: "{{ item }}"
+        state: link
+        force: yes
+      loop:
+        - /var/lib/postgresql/.psql_history
+        - /home/ubuntu/.psql_history
+
+    - name: "[CIS 2.4] Remove insecure .pg_service.conf containing plaintext passwords"
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/postgresql/.pg_service.conf
+        - /home/ubuntu/.pg_service.conf
+        - /root/.pg_service.conf
+
+    - name: "[CIS 5.3] Ensure local UNIX socket uses peer authentication"
+      replace:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        regexp: '^(local\s+\S+\s+\S+\s+)(trust|md5|password)\s*$'
+        replace: '\1peer'
+        backup: yes
+      notify: Reload PostgreSQL
+
+    - name: "[CIS 5.4] Remove any insecure trust/md5/password/ident host rules in pg_hba.conf"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        regexp: '^(host|hostssl|hostnossl)\s+.*\s+(trust|md5|password|ident)\s*$'
+        state: absent
+        backup: yes
+      notify: Reload PostgreSQL
+
+    - name: "[CIS 5.4] Ensure VPC internal network uses scram-sha-256 authentication"
+      lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "host    all             all             {{ vpc_cidr }}             scram-sha-256"
+        state: present
+        backup: yes
+      notify: Reload PostgreSQL
+
+    - name: "[CIS 3.2] Ensure postgresql-16-pgaudit package is installed"
+      apt:
+        name: postgresql-16-pgaudit
+        state: present
+        update_cache: yes
+
+    - name: "[CIS 5.2 / 6.8 / 6.9 / 3.1.x / 3.2] Harden PostgreSQL runtime parameters"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET listen_addresses = '{{ inventory_hostname }},127.0.0.1';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries = 'pgaudit';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl = 'on';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_min_protocol_version = 'TLSv1.2';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_destination = 'stderr';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_file_mode = '0600';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_min_messages = 'warning';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_connections = 'on';"
+        psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_disconnections = 'on';"
+      notify: Restart PostgreSQL
+
+  handlers:
+    - name: Reload PostgreSQL
+      become_user: postgres
+      shell: |
+        BAD_HBA=$(psql -X -A -t -c "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")
+        if [ "$BAD_HBA" -gt 0 ]; then
+          echo "ERROR: Invalid pg_hba.conf syntax detected!" >&2
+          exit 1
+        fi
+        psql -v ON_ERROR_STOP=1 -c "SELECT pg_reload_conf();"
+
+    - name: Restart PostgreSQL
+      systemd:
+        name: postgresql
+        state: restarted
+
+- name: "Case 2 Remediation - SQL Privileges, RLS & Regression Check (Primary Only)"
+  hosts: primary
+  become: yes
+  tasks:
+    - name: "[Validation] Verify zero syntax errors in pg_hba_file_rules and pg_file_settings"
+      become_user: postgres
+      shell: |
+        HBA_ERR=$(psql -X -A -t -c "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")
+        CONF_ERR=$(psql -X -A -t -c "SELECT count(*) FROM pg_file_settings WHERE error IS NOT NULL;")
+        echo "hba_errors=${HBA_ERR}, conf_errors=${CONF_ERR}"
+        [ "$HBA_ERR" -eq 0 ] && [ "$CONF_ERR" -eq 0 ]
+
+    - name: "[CIS 4.3] Revoke excessive administrative privileges from app roles"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -c "ALTER ROLE app_owner NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;"
+        psql -v ON_ERROR_STOP=1 -c "ALTER ROLE app_writer NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;"
+        psql -v ON_ERROR_STOP=1 -c "ALTER ROLE app_reader NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;"
+
+    - name: "[CIS 4.4] Lock out inactive account (intern_inactive)"
+      become_user: postgres
+      shell: psql -v ON_ERROR_STOP=1 -c "ALTER ROLE intern_inactive NOLOGIN;"
+
+    - name: "[CIS 4.5] Convert SECURITY DEFINER function to SECURITY INVOKER and revoke PUBLIC"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -d {{ db_name }} << 'EOF'
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'update_emp_salary') THEN
+            ALTER FUNCTION update_emp_salary(INT, NUMERIC) SECURITY INVOKER;
+            REVOKE ALL ON FUNCTION update_emp_salary(INT, NUMERIC) FROM PUBLIC;
+            GRANT EXECUTE ON FUNCTION update_emp_salary(INT, NUMERIC) TO app_owner;
+          END IF;
+        END
+        $$;
+        EOF
+
+    - name: "[CIS 4.6] Revoke excessive DML privileges from app_reader and keep writer rights"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -d {{ db_name }} -c "REVOKE INSERT, UPDATE, DELETE ON TABLE employees FROM app_reader;"
+        psql -v ON_ERROR_STOP=1 -d {{ db_name }} -c "GRANT SELECT ON TABLE employees TO app_reader;"
+        psql -v ON_ERROR_STOP=1 -d {{ db_name }} -c "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE employees TO app_writer;"
+
+    - name: "[CIS 4.7] Enable Row Level Security (RLS) with policies for both app_reader and app_writer"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -d {{ db_name }} << 'EOF'
+        ALTER TABLE employees ENABLE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS emp_read_policy ON employees;
+        DROP POLICY IF EXISTS emp_write_policy ON employees;
+        CREATE POLICY emp_read_policy ON employees
+          FOR SELECT TO app_reader
+          USING (department = 'HR');
+        CREATE POLICY emp_write_policy ON employees
+          FOR ALL TO app_writer
+          USING (true)
+          WITH CHECK (true);
+        EOF
+
+    - name: "[CIS 4.9] Grant predefined role pg_monitor to monitor_dba and revoke SUPERUSER"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -c "GRANT pg_monitor TO monitor_dba;"
+        psql -v ON_ERROR_STOP=1 -c "ALTER ROLE monitor_dba NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;"
+
+    - name: "[CIS 5.5] Configure per-account connection limits"
+      become_user: postgres
+      shell: |
+        psql -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres CONNECTION LIMIT 10;"
+        for r in replicator app_owner app_writer app_reader intern_inactive monitor_dba; do
+          psql -v ON_ERROR_STOP=1 -c "ALTER ROLE $r CONNECTION LIMIT 5;"
+        done
+
+    - name: "[CIS 3.2] Ensure pgAudit extension exists in nt542_db"
+      become_user: postgres
+      shell: psql -v ON_ERROR_STOP=1 -d {{ db_name }} -c "CREATE EXTENSION IF NOT EXISTS pgaudit;"
+
+    - name: "[Regression Check] Verify Encrypted Streaming Replication is active after hardening"
+      become_user: postgres
+      shell: |
+        psql -X -A -t -c "SELECT r.client_addr || ':' || r.state || ':ssl=' || s.ssl FROM pg_stat_replication r JOIN pg_stat_ssl s ON r.pid = s.pid;"
+      register: rep_status
+      retries: 5
+      delay: 3
+      until: "'streaming:ssl=true' in rep_status.stdout"
+      when: not ansible_check_mode
+
+    - name: "Display Replication verification result"
+      debug:
+        msg: "Replication Status after Remediation: {{ rep_status.stdout | default('skipped in check mode') }}"
